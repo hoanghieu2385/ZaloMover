@@ -1,7 +1,8 @@
-// ZaloMover.cs — C# 5 / .NET Framework 4.x / Windows 10-11
+﻿// ZaloMover.cs — C# 5 / .NET Framework 4.x / Windows 10-11
 // Build: build.bat (uses csc.exe bundled with Windows, no SDK needed)
 // Chuyen du lieu Zalo sang o khac (copy -> kiem tra -> doi ten -Old -> junction).
-// Sau khi Zalo mo duoc tu vi tri moi, hoi xoa thu muc -Old de giai phong o C.
+// Tinh nang: chon thu muc can chuyen, tao/ sua loi tat (Desktop, Start Menu),
+// sau khi Zalo mo duoc tu vi tri moi thi hoi xoa thu muc -Old.
 
 using System;
 using System.Collections.Generic;
@@ -9,6 +10,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace ZaloMover
@@ -18,6 +20,84 @@ namespace ZaloMover
         public string Name;
         public string Dir;
         public string OldPath { get { return Dir + "-Old"; } }
+    }
+
+    public static class Shortcuts
+    {
+        public static string ZaloExe
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\Zalo\Zalo.exe"); }
+        }
+        public static string DesktopLnk
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Zalo.lnk"); }
+        }
+        public static string StartMenuLnk
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Zalo.lnk"); }
+        }
+
+        public static string ReadTarget(string lnk)
+        {
+            try
+            {
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                dynamic sh = Activator.CreateInstance(t);
+                dynamic s = sh.CreateShortcut(lnk);
+                return (string)s.TargetPath;
+            }
+            catch { return null; }
+        }
+
+        public static bool Write(string lnk, string exe)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(lnk));
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                dynamic sh = Activator.CreateInstance(t);
+                dynamic s = sh.CreateShortcut(lnk);
+                s.TargetPath = exe;
+                s.WorkingDirectory = Path.GetDirectoryName(exe);
+                s.IconLocation = exe + ",0";
+                s.Save();
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // Loi tat Zalo luon tro ve duong dan goc tren o C (%%LOCALAPPDATA%%\Programs\Zalo\Zalo.exe),
+        // vi du lieu da duoc lien ket (junction) nen luon chay duoc du o that nam o dau.
+        // Ham nay sua moi loi tat Zalo tro sai (vd: tro D:\Zalo\... sau khi khoi phuc) hoac broken.
+        public static int RepairBroken(Action<string> log)
+        {
+            string exe = ZaloExe;
+            if (!File.Exists(exe)) return 0;
+            var cand = new List<string>();
+            foreach (var dir in new[] {
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
+            })
+            {
+                if (!Directory.Exists(dir)) continue;
+                try
+                {
+                    foreach (var f in Directory.EnumerateFiles(dir, "*.lnk", SearchOption.AllDirectories))
+                        if (Path.GetFileName(f).IndexOf("Zalo", StringComparison.OrdinalIgnoreCase) >= 0) cand.Add(f);
+                }
+                catch { }
+            }
+            int repaired = 0;
+            foreach (var lnk in cand)
+            {
+                string tgt = ReadTarget(lnk);
+                if (string.Equals(tgt, exe, StringComparison.OrdinalIgnoreCase)) continue;
+                if (Write(lnk, exe)) { repaired++; log("Đã sửa lối tắt: " + lnk); }
+            }
+            return repaired;
+        }
     }
 
     public static class Core
@@ -131,7 +211,6 @@ namespace ZaloMover
             return true;
         }
 
-        // target = duong dan tren o moi (null neu khong biet)
         public static bool RestoreItem(Item it, string target, Action<string> log)
         {
             string src = it.Dir;
@@ -181,7 +260,7 @@ namespace ZaloMover
             {
                 try { p.Kill(); } catch { }
             }
-            for (int i = 0; i < 30 && Process.GetProcessesByName("Zalo").Length > 0; i++) System.Threading.Thread.Sleep(200);
+            for (int i = 0; i < 30 && Process.GetProcessesByName("Zalo").Length > 0; i++) Thread.Sleep(200);
         }
 
         // ------------------------------------------------------------ selftest
@@ -216,6 +295,12 @@ namespace ZaloMover
             check("content intact", CountFiles(src) == 2 && File.ReadAllText(Path.Combine(src, "a.txt")) == "hello");
             check("target cleaned", !Directory.Exists(Path.Combine(root, "ZaloData")));
 
+            string lnk = Path.Combine(baseDir, "test.lnk");
+            string fakeExe = Path.Combine(baseDir, "fake.exe");
+            File.WriteAllText(fakeExe, "x");
+            check("shortcut write", Shortcuts.Write(lnk, fakeExe));
+            check("shortcut read", string.Equals(Shortcuts.ReadTarget(lnk), fakeExe, StringComparison.OrdinalIgnoreCase));
+
             RemoveTree(baseDir);
             return fails;
         }
@@ -224,50 +309,70 @@ namespace ZaloMover
     public class MainForm : Form
     {
         readonly Item[] items = Core.BuildItems();
+        CheckBox[] chkItems;
+        CheckBox chkDesktop, chkStart;
         ComboBox cmb;
         Button btnMove, btnDelete, btnRestore;
         Label lblInfo, lblHint;
         TextBox log;
-        Timer timer;
+        System.Windows.Forms.Timer timer;
         bool zaloSeen;
 
         public MainForm()
         {
             Text = "Zalo Mover";
-            ClientSize = new Size(660, 560);
+            ClientSize = new Size(680, 640);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             Font = new Font("Segoe UI", 9);
 
-            lblInfo = new Label { Location = new Point(14, 10), Size = new Size(632, 46) };
+            lblInfo = new Label { Location = new Point(14, 10), Size = new Size(652, 46) };
             Controls.Add(lblInfo);
 
-            Controls.Add(new Label { Text = "Chọn ổ đích:", Location = new Point(14, 66), Size = new Size(80, 22) });
+            var grpItems = new GroupBox { Text = "Thư mục sẽ chuyển", Location = new Point(14, 62), Size = new Size(420, 150) };
+            Controls.Add(grpItems);
+            chkItems = new CheckBox[items.Length];
+            for (int i = 0; i < items.Length; i++)
+            {
+                var c = new CheckBox { Location = new Point(14, 24 + i * 24), Size = new Size(396, 22), Text = items[i].Name, Checked = true };
+                chkItems[i] = c;
+                grpItems.Controls.Add(c);
+            }
 
-            cmb = new ComboBox { Location = new Point(100, 64), Size = new Size(546, 24), DropDownStyle = ComboBoxStyle.DropDownList };
+            var grpShort = new GroupBox { Text = "Tạo lối tắt", Location = new Point(444, 62), Size = new Size(222, 150) };
+            Controls.Add(grpShort);
+            chkDesktop = new CheckBox { Location = new Point(14, 24), Size = new Size(196, 22), Text = "Desktop", Checked = true };
+            chkStart = new CheckBox { Location = new Point(14, 52), Size = new Size(196, 22), Text = "Start Menu (Programs)", Checked = true };
+            grpShort.Controls.Add(chkDesktop);
+            grpShort.Controls.Add(chkStart);
+            grpShort.Controls.Add(new Label { Location = new Point(14, 92), Size = new Size(196, 44), ForeColor = Color.Gray,
+                Text = "Lối tắt luôn trỏ về chỗ cũ trên ổ C (qua liên kết), nên khôi phục hay đổi chỗ không bị hỏng." });
+
+            Controls.Add(new Label { Text = "Chọn ổ đích:", Location = new Point(14, 222), Size = new Size(80, 22) });
+            cmb = new ComboBox { Location = new Point(100, 220), Size = new Size(566, 24), DropDownStyle = ComboBoxStyle.DropDownList };
             cmb.SelectedIndexChanged += delegate { UpdateState(); };
             Controls.Add(cmb);
 
-            btnMove = new Button { Text = "Chuyển sang ổ mới", Location = new Point(14, 100), Size = new Size(200, 34) };
+            btnMove = new Button { Text = "Chuyển sang ổ mới", Location = new Point(14, 256), Size = new Size(200, 34) };
             btnMove.Click += delegate { OnMove(); };
             Controls.Add(btnMove);
 
-            btnDelete = new Button { Text = "Xoá bản cũ (-Old)", Location = new Point(224, 100), Size = new Size(200, 34) };
+            btnDelete = new Button { Text = "Xoá bản cũ (-Old)", Location = new Point(224, 256), Size = new Size(200, 34) };
             btnDelete.Click += delegate { OnDeleteOld(); };
             Controls.Add(btnDelete);
 
-            btnRestore = new Button { Text = "Khôi phục về chỗ cũ", Location = new Point(434, 100), Size = new Size(212, 34) };
+            btnRestore = new Button { Text = "Khôi phục về chỗ cũ", Location = new Point(434, 256), Size = new Size(232, 34) };
             btnRestore.Click += delegate { OnRestore(); };
             Controls.Add(btnRestore);
 
-            lblHint = new Label { Location = new Point(14, 144), Size = new Size(632, 40), ForeColor = Color.FromArgb(0, 90, 160) };
+            lblHint = new Label { Location = new Point(14, 298), Size = new Size(652, 40), ForeColor = Color.FromArgb(0, 90, 160) };
             Controls.Add(lblHint);
 
             log = new TextBox
             {
-                Location = new Point(14, 190),
-                Size = new Size(632, 356),
+                Location = new Point(14, 344),
+                Size = new Size(652, 282),
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
@@ -277,7 +382,7 @@ namespace ZaloMover
             };
             Controls.Add(log);
 
-            timer = new Timer { Interval = 1000 };
+            timer = new System.Windows.Forms.Timer { Interval = 1000 };
             timer.Tick += delegate { OnTick(); };
             timer.Start();
         }
@@ -315,11 +420,23 @@ namespace ZaloMover
             var linked = Linked();
             var olds = Olds();
 
+            int enabledChecked = 0;
+            for (int i = 0; i < items.Length; i++)
+            {
+                bool exists = Directory.Exists(items[i].Dir) || Directory.Exists(items[i].Dir + "-Old");
+                bool isLink = Core.IsLink(items[i].Dir);
+                chkItems[i].Visible = exists;
+                chkItems[i].Enabled = exists && !isLink;
+                chkItems[i].Text = items[i].Name + (isLink ? "  (đang liên kết)" : "");
+                if (isLink) chkItems[i].Checked = true;
+                if (exists && !isLink && chkItems[i].Checked) enabledChecked++;
+            }
+
             string where = linked.Length > 0 ? FindTarget(linked[0]) : null;
             string whereTxt = where != null ? "Đang lưu tại: " + where : (linked.Length > 0 ? "Đang lưu tại ổ khác." : "Đang lưu tại ổ C (mặc định).");
             lblInfo.Text = "Tìm thấy " + present.Length + "/5 thư mục Zalo: " + string.Join(", ", present.Select(i => i.Name)) + "\r\n" + whereTxt;
 
-            btnMove.Enabled = present.Length > 0 && linked.Length == 0 && cmb.SelectedIndex >= 0;
+            btnMove.Enabled = linked.Length == 0 && enabledChecked > 0 && cmb.SelectedIndex >= 0;
             btnDelete.Enabled = linked.Length > 0 && olds.Length > 0 && zaloSeen;
             btnRestore.Enabled = linked.Length > 0;
 
@@ -332,7 +449,7 @@ namespace ZaloMover
             else if (olds.Length > 0 && linked.Length == 0)
                 lblHint.Text = "Có bản cũ (-Old) sót lại trên ổ C và Zalo chưa có liên kết. Bấm \"Khôi phục về chỗ cũ\" để trả lại.";
             else
-                lblHint.Text = "Chọn ổ đích rồi bấm \"Chuyển sang ổ mới\". Tool tự tắt Zalo, sao chép, đối chiếu số file rồi mới tạo liên kết.";
+                lblHint.Text = "Chọn thư mục và ổ đích rồi bấm \"Chuyển sang ổ mới\". Tool tự tắt Zalo, sao chép, đối chiếu số file rồi mới tạo liên kết.";
         }
 
         void OnTick()
@@ -361,6 +478,15 @@ namespace ZaloMover
             return Process.GetProcessesByName("Zalo").Length == 0;
         }
 
+        void EnsureShortcuts()
+        {
+            string exe = Shortcuts.ZaloExe;
+            if (!File.Exists(exe)) return;
+            if (chkDesktop.Checked) Shortcuts.Write(Shortcuts.DesktopLnk, exe);
+            if (chkStart.Checked) Shortcuts.Write(Shortcuts.StartMenuLnk, exe);
+            Shortcuts.RepairBroken(Log);
+        }
+
         void OnMove()
         {
             try
@@ -368,7 +494,10 @@ namespace ZaloMover
                 if (!ConfirmZaloClosed()) { Log("Huỷ: Zalo vẫn đang chạy."); return; }
                 string drive = cmb.SelectedItem.ToString().Substring(0, 1);
                 string root = drive + ":\\Zalo";
-                var work = Present().Where(i => !Core.IsLink(i.Dir)).ToArray();
+                var work = new List<Item>();
+                for (int i = 0; i < items.Length; i++)
+                    if (chkItems[i].Checked && chkItems[i].Enabled) work.Add(items[i]);
+
                 long need = work.Sum(i => Core.DirBytes(i.Dir));
                 long free = new DriveInfo(drive).AvailableFreeSpace;
                 if (free < (long)(need * 1.1))
@@ -388,6 +517,7 @@ namespace ZaloMover
                         break;
                     }
                 }
+                EnsureShortcuts();
                 zaloSeen = false;
                 UpdateState();
                 if (allOk)
@@ -434,6 +564,7 @@ namespace ZaloMover
                 if (r != DialogResult.Yes) return;
                 Log("Đang khôi phục ...");
                 foreach (var it in linked) Core.RestoreItem(it, FindTarget(it), Log);
+                Shortcuts.RepairBroken(Log);
                 Log("Đã khôi phục. Mở Zalo thử.");
             }
             catch (Exception ex) { Log("LỖI: " + ex.Message); }
@@ -456,6 +587,7 @@ namespace ZaloMover
                 catch { }
             }
             if (cmb.Items.Count > 0) cmb.SelectedIndex = 0;
+            Shortcuts.RepairBroken(Log);
             Log("Sẵn sàng.");
             UpdateState();
         }
