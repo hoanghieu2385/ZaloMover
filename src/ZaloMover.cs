@@ -321,58 +321,58 @@ namespace ZaloMover
         public MainForm()
         {
             Text = "Zalo Mover";
-            ClientSize = new Size(680, 640);
+            ClientSize = new Size(720, 520);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            Font = new Font("Segoe UI", 9);
+            Font = new Font("Segoe UI", 11);
 
-            lblInfo = new Label { Location = new Point(14, 10), Size = new Size(652, 46) };
+            lblInfo = new Label { Location = new Point(16, 12), Size = new Size(688, 52) };
             Controls.Add(lblInfo);
 
-            var grpItems = new GroupBox { Text = "Thư mục sẽ chuyển", Location = new Point(14, 62), Size = new Size(420, 150) };
+            var grpItems = new GroupBox { Text = "Thư mục sẽ chuyển", Location = new Point(16, 70), Size = new Size(420, 166) };
             Controls.Add(grpItems);
             chkItems = new CheckBox[items.Length];
             for (int i = 0; i < items.Length; i++)
             {
-                var c = new CheckBox { Location = new Point(14, 24 + i * 24), Size = new Size(396, 22), Text = items[i].Name, Checked = true };
+                var c = new CheckBox { Location = new Point(16, 26 + i * 27), Size = new Size(392, 26), Text = items[i].Name, Checked = true };
                 chkItems[i] = c;
                 grpItems.Controls.Add(c);
             }
 
-            var grpShort = new GroupBox { Text = "Tạo lối tắt", Location = new Point(444, 62), Size = new Size(222, 150) };
+            var grpShort = new GroupBox { Text = "Tạo lối tắt", Location = new Point(448, 70), Size = new Size(256, 166) };
             Controls.Add(grpShort);
-            chkDesktop = new CheckBox { Location = new Point(14, 24), Size = new Size(196, 22), Text = "Desktop", Checked = true };
-            chkStart = new CheckBox { Location = new Point(14, 52), Size = new Size(196, 22), Text = "Start Menu (Programs)", Checked = true };
+            chkDesktop = new CheckBox { Location = new Point(16, 26), Size = new Size(228, 26), Text = "Desktop", Checked = true };
+            chkStart = new CheckBox { Location = new Point(16, 58), Size = new Size(228, 26), Text = "Start Menu", Checked = true };
             grpShort.Controls.Add(chkDesktop);
             grpShort.Controls.Add(chkStart);
-            grpShort.Controls.Add(new Label { Location = new Point(14, 92), Size = new Size(196, 44), ForeColor = Color.Gray,
-                Text = "Lối tắt luôn trỏ về chỗ cũ trên ổ C (qua liên kết), nên khôi phục hay đổi chỗ không bị hỏng." });
+            grpShort.Controls.Add(new Label { Location = new Point(16, 96), Size = new Size(228, 60), ForeColor = Color.Gray, Font = new Font("Segoe UI", 9),
+                Text = "Lối tắt luôn trỏ về chỗ cũ trên ổ C (qua liên kết), khôi phục không bị hỏng." });
 
-            Controls.Add(new Label { Text = "Chọn ổ đích:", Location = new Point(14, 222), Size = new Size(80, 22) });
-            cmb = new ComboBox { Location = new Point(100, 220), Size = new Size(566, 24), DropDownStyle = ComboBoxStyle.DropDownList };
+            Controls.Add(new Label { Text = "Ổ đích:", Location = new Point(16, 250), Size = new Size(80, 28) });
+            cmb = new ComboBox { Location = new Point(104, 248), Size = new Size(600, 30), DropDownStyle = ComboBoxStyle.DropDownList };
             cmb.SelectedIndexChanged += delegate { UpdateState(); };
             Controls.Add(cmb);
 
-            btnMove = new Button { Text = "Chuyển sang ổ mới", Location = new Point(14, 256), Size = new Size(200, 34) };
+            btnMove = new Button { Text = "Chuyển sang ổ mới", Location = new Point(16, 292), Size = new Size(220, 46), Font = new Font("Segoe UI", 11, FontStyle.Bold) };
             btnMove.Click += delegate { OnMove(); };
             Controls.Add(btnMove);
 
-            btnDelete = new Button { Text = "Xoá bản cũ (-Old)", Location = new Point(224, 256), Size = new Size(200, 34) };
+            btnDelete = new Button { Text = "Xoá bản cũ (-Old)", Location = new Point(248, 292), Size = new Size(220, 46), Font = new Font("Segoe UI", 11, FontStyle.Bold) };
             btnDelete.Click += delegate { OnDeleteOld(); };
             Controls.Add(btnDelete);
 
-            btnRestore = new Button { Text = "Khôi phục về chỗ cũ", Location = new Point(434, 256), Size = new Size(232, 34) };
+            btnRestore = new Button { Text = "Khôi phục về chỗ cũ", Location = new Point(480, 292), Size = new Size(224, 46), Font = new Font("Segoe UI", 11, FontStyle.Bold) };
             btnRestore.Click += delegate { OnRestore(); };
             Controls.Add(btnRestore);
 
-            lblHint = new Label { Location = new Point(14, 298), Size = new Size(652, 40), ForeColor = Color.FromArgb(0, 90, 160) };
+            lblHint = new Label { Location = new Point(16, 348), Size = new Size(688, 44), ForeColor = Color.FromArgb(0, 90, 160) };
             Controls.Add(lblHint);
 
             log = new TextBox
             {
-                Location = new Point(14, 344),
-                Size = new Size(652, 282),
+                Location = new Point(16, 398),
+                Size = new Size(688, 106),
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
