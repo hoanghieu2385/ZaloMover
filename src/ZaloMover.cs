@@ -1,8 +1,10 @@
 ﻿// ZaloMover.cs — C# 5 / .NET Framework 4.x / Windows 10-11
-// Build: build.bat (uses csc.exe bundled with Windows, no SDK needed)
+// Build: src\build.bat (uses csc.exe bundled with Windows, no SDK needed)
 // Chuyen du lieu Zalo sang o khac (copy -> kiem tra -> doi ten -Old -> junction).
 // Tinh nang: chon thu muc can chuyen, tao/ sua loi tat (Desktop, Start Menu),
 // sau khi Zalo mo duoc tu vi tri moi thi hoi xoa thu muc -Old.
+// Copy chay nen (giao dien khong treo), co thanh tien do, robocopy uu tien thap
+// (background I/O) de may yeu van muot.
 
 using System;
 using System.Collections.Generic;
@@ -10,6 +12,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -102,6 +106,18 @@ namespace ZaloMover
 
     public static class Core
     {
+        const uint PROCESS_MODE_BACKGROUND_BEGIN = 0x00100000;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetPriorityClass(IntPtr hProcess, uint dwPriorityClass);
+
+        // Ha uu tien CPU + I/O cua robocopy de may yeu van muot khi copy.
+        static void LowerPriority(Process p)
+        {
+            try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+            try { SetPriorityClass(p.Handle, PROCESS_MODE_BACKGROUND_BEGIN); } catch { }
+        }
+
         public static Item[] BuildItems()
         {
             return new[]
@@ -155,9 +171,54 @@ namespace ZaloMover
             }
         }
 
-        public static int Robocopy(string src, string dst, out string output)
+        // Dong output cua robocopy khi dung /BYTES /NC: "   \t  \t   1234\t<duong dan>".
+        // Dong loi / canh bao khong bat dau bang so nen bi bo qua.
+        public static bool TryParseBytes(string line, out long bytes)
         {
-            return RunHidden("robocopy.exe", "\"" + src + "\" \"" + dst + "\" /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP", out output);
+            bytes = 0;
+            int i = 0;
+            while (i < line.Length && (line[i] == ' ' || line[i] == '\t')) i++;
+            int start = i;
+            while (i < line.Length && line[i] >= '0' && line[i] <= '9') i++;
+            if (i == start || i >= line.Length) return false;
+            if (line[i] != ' ' && line[i] != '\t') return false;
+            return long.TryParse(line.Substring(start, i - start), out bytes);
+        }
+
+        // Robocopy chay nen, doc tung dong output de cong don byte da copy cho thanh tien do.
+        public static int Robocopy(string src, string dst, Action<long> onBytes, out string output)
+        {
+            var psi = new ProcessStartInfo("robocopy.exe",
+                "\"" + src + "\" \"" + dst + "\" /E /COPY:DAT /R:1 /W:1 /NDL /NJH /NJS /NP /BYTES /NC")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            var sb = new StringBuilder();
+            object gate = new object();
+            using (var p = new Process { StartInfo = psi })
+            {
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (gate) sb.AppendLine(e.Data);
+                    long n;
+                    if (onBytes != null && TryParseBytes(e.Data, out n)) onBytes(n);
+                };
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) lock (gate) sb.AppendLine(e.Data);
+                };
+                p.Start();
+                LowerPriority(p);
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.WaitForExit();
+                output = sb.ToString().Trim();
+                return p.ExitCode;
+            }
         }
 
         public static bool RemoveTree(string p)
@@ -168,7 +229,7 @@ namespace ZaloMover
             return !Directory.Exists(p);
         }
 
-        public static bool MoveItem(Item it, string root, Action<string> log)
+        public static bool MoveItem(Item it, string root, Action<string> log, Action<long> onBytes = null)
         {
             string dst = Path.Combine(root, it.Name);
             string src = it.Dir;
@@ -181,7 +242,7 @@ namespace ZaloMover
 
             log("  " + it.Name + ": dang sao chep...");
             string o;
-            int rc = Robocopy(src, dst, out o);
+            int rc = Robocopy(src, dst, onBytes, out o);
             if (rc >= 8) { log("  LOI " + it.Name + ": robocopy ma " + rc + "."); return false; }
 
             int n1 = CountFiles(src);
@@ -211,7 +272,7 @@ namespace ZaloMover
             return true;
         }
 
-        public static bool RestoreItem(Item it, string target, Action<string> log)
+        public static bool RestoreItem(Item it, string target, Action<string> log, Action<long> onBytes = null)
         {
             string src = it.Dir;
             string old = it.OldPath;
@@ -228,7 +289,7 @@ namespace ZaloMover
             else if (target != null && Directory.Exists(target))
             {
                 log("  " + it.Name + ": chep nguoc tu " + target + "...");
-                int rc = Robocopy(target, src, out o);
+                int rc = Robocopy(target, src, onBytes, out o);
                 if (rc >= 8) { log("  LOI " + it.Name + ": robocopy ma " + rc + "."); return false; }
                 if (CountFiles(src) < CountFiles(target)) { log("  LOI " + it.Name + ": chep nguoc thieu file."); return false; }
                 log("  " + it.Name + ": da khoi phuc.");
@@ -284,7 +345,13 @@ namespace ZaloMover
                 if (!ok) fails++;
             };
 
-            check("move ok", MoveItem(it, root, log));
+            long pb;
+            check("parse bytes line", TryParseBytes("\t  \t       7\tC:\\x\\a.txt", out pb) && pb == 7);
+            check("parse ignores error", !TryParseBytes("ERROR 32 (0x00000020) Copying File x", out pb));
+
+            long counted = 0;
+            check("move ok", MoveItem(it, root, log, delegate(long n) { counted += n; }));
+            check("bytes counted", counted == 10);
             check("link created", IsLink(src));
             check("old kept", CountFiles(it.OldPath) == 2);
             check("target copied", CountFiles(Path.Combine(root, "ZaloData")) == 2);
@@ -313,15 +380,22 @@ namespace ZaloMover
         CheckBox chkDesktop, chkStart;
         ComboBox cmb;
         Button btnMove, btnDelete, btnRestore;
-        Label lblInfo, lblHint;
+        Label lblInfo, lblHint, lblProgress;
+        ProgressBar progress;
         TextBox log;
         System.Windows.Forms.Timer timer;
         bool zaloSeen;
+        bool busy;
+        int tick;
+
+        readonly object progLock = new object();
+        long copiedBytes, totalBytes;
+        string curItem = "";
 
         public MainForm()
         {
             Text = "Zalo Mover";
-            ClientSize = new Size(720, 520);
+            ClientSize = new Size(720, 568);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -369,10 +443,16 @@ namespace ZaloMover
             lblHint = new Label { Location = new Point(16, 348), Size = new Size(688, 44), ForeColor = Color.FromArgb(0, 90, 160) };
             Controls.Add(lblHint);
 
+            lblProgress = new Label { Location = new Point(16, 396), Size = new Size(688, 20) };
+            Controls.Add(lblProgress);
+
+            progress = new ProgressBar { Location = new Point(16, 418), Size = new Size(688, 22), Style = ProgressBarStyle.Continuous };
+            Controls.Add(progress);
+
             log = new TextBox
             {
-                Location = new Point(16, 398),
-                Size = new Size(688, 106),
+                Location = new Point(16, 448),
+                Size = new Size(688, 90),
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
@@ -382,7 +462,11 @@ namespace ZaloMover
             };
             Controls.Add(log);
 
-            timer = new System.Windows.Forms.Timer { Interval = 1000 };
+            var lnkHelp = new LinkLabel { Location = new Point(540, 542), Size = new Size(164, 20), Text = "Hướng dẫn chi tiết", TextAlign = ContentAlignment.MiddleRight };
+            lnkHelp.LinkClicked += delegate { OnOpenHelp(); };
+            Controls.Add(lnkHelp);
+
+            timer = new System.Windows.Forms.Timer { Interval = 200 };
             timer.Tick += delegate { OnTick(); };
             timer.Start();
         }
@@ -392,7 +476,20 @@ namespace ZaloMover
             log.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg + "\r\n");
             log.SelectionStart = log.TextLength;
             log.ScrollToCaret();
-            Application.DoEvents();
+        }
+
+        // Dua viec len UI thread tu worker (BeginInvoke FIFO, worker khong bi block).
+        void PostUI(Action a)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try { BeginInvoke(a); } catch { }
+        }
+
+        static string FmtBytes(long b)
+        {
+            if (b >= 1024L * 1024 * 1024) return (b / 1024.0 / 1024 / 1024).ToString("0.00") + " GB";
+            if (b >= 1024L * 1024) return (b / 1024.0 / 1024).ToString("0.0") + " MB";
+            return (b / 1024).ToString("0") + " KB";
         }
 
         Item[] Present() { return items.Where(i => Directory.Exists(i.Dir) || Directory.Exists(i.OldPath)).ToArray(); }
@@ -426,7 +523,7 @@ namespace ZaloMover
                 bool exists = Directory.Exists(items[i].Dir) || Directory.Exists(items[i].Dir + "-Old");
                 bool isLink = Core.IsLink(items[i].Dir);
                 chkItems[i].Visible = exists;
-                chkItems[i].Enabled = exists && !isLink;
+                chkItems[i].Enabled = exists && !isLink && !busy;
                 chkItems[i].Text = items[i].Name + (isLink ? "  (đang liên kết)" : "");
                 if (isLink) chkItems[i].Checked = true;
                 if (exists && !isLink && chkItems[i].Checked) enabledChecked++;
@@ -436,9 +533,12 @@ namespace ZaloMover
             string whereTxt = where != null ? "Đang lưu tại: " + where : (linked.Length > 0 ? "Đang lưu tại ổ khác." : "Đang lưu tại ổ C (mặc định).");
             lblInfo.Text = "Tìm thấy " + present.Length + "/5 thư mục Zalo: " + string.Join(", ", present.Select(i => i.Name)) + "\r\n" + whereTxt;
 
-            btnMove.Enabled = linked.Length == 0 && enabledChecked > 0 && cmb.SelectedIndex >= 0;
-            btnDelete.Enabled = linked.Length > 0 && olds.Length > 0 && zaloSeen;
-            btnRestore.Enabled = linked.Length > 0;
+            cmb.Enabled = !busy;
+            chkDesktop.Enabled = !busy;
+            chkStart.Enabled = !busy;
+            btnMove.Enabled = !busy && linked.Length == 0 && enabledChecked > 0 && cmb.SelectedIndex >= 0;
+            btnDelete.Enabled = !busy && linked.Length > 0 && olds.Length > 0 && zaloSeen;
+            btnRestore.Enabled = !busy && linked.Length > 0;
 
             if (linked.Length > 0 && olds.Length > 0 && !zaloSeen)
                 lblHint.Text = "Bước 2: mở Zalo, đăng nhập, kiểm tra tin nhắn và file. Khi cửa sổ Zalo hiện lên, tool sẽ hỏi xoá bản cũ.";
@@ -452,8 +552,22 @@ namespace ZaloMover
                 lblHint.Text = "Chọn thư mục và ổ đích rồi bấm \"Chuyển sang ổ mới\". Tool tự tắt Zalo, sao chép, đối chiếu số file rồi mới tạo liên kết.";
         }
 
+        void UpdateProgress()
+        {
+            long copied, total;
+            string name;
+            lock (progLock) { copied = copiedBytes; total = totalBytes; name = curItem; }
+            if (total <= 0) return;
+            int pct = (int)Math.Min(100, Math.Max(0, copied * 100 / total));
+            if (progress.Value != pct) progress.Value = pct;
+            lblProgress.Text = (name.Length > 0 ? name + ": " : "") + pct + "%  (" + FmtBytes(copied) + " / " + FmtBytes(total) + ")";
+        }
+
         void OnTick()
         {
+            if (busy) { UpdateProgress(); return; }
+            tick++;
+            if (tick % 5 != 0) return; // UpdateState ~1 lan/giay
             if (!zaloSeen && Linked().Length > 0 && Olds().Length > 0 && Core.ZaloWindowOpen())
             {
                 zaloSeen = true;
@@ -468,6 +582,26 @@ namespace ZaloMover
             UpdateState();
         }
 
+        // Chay tac vu nen: giao dien van ve/keo duoc, khong treo.
+        void StartWork(Action work, string initialText = "Đang chuẩn bị...")
+        {
+            busy = true;
+            tick = 0;
+            lock (progLock) { copiedBytes = 0; totalBytes = 0; curItem = ""; }
+            progress.Value = 0;
+            lblProgress.Text = initialText;
+            UpdateState();
+            var th = new Thread(delegate()
+            {
+                try { work(); }
+                catch (Exception ex) { PostUI(delegate { Log("LỖI: " + ex.Message); }); }
+                finally { PostUI(delegate { busy = false; UpdateState(); }); }
+            });
+            th.IsBackground = true;
+            th.SetApartmentState(ApartmentState.STA);
+            th.Start();
+        }
+
         bool ConfirmZaloClosed()
         {
             if (Process.GetProcessesByName("Zalo").Length == 0) return true;
@@ -478,58 +612,81 @@ namespace ZaloMover
             return Process.GetProcessesByName("Zalo").Length == 0;
         }
 
-        void EnsureShortcuts()
-        {
-            string exe = Shortcuts.ZaloExe;
-            if (!File.Exists(exe)) return;
-            if (chkDesktop.Checked) Shortcuts.Write(Shortcuts.DesktopLnk, exe);
-            if (chkStart.Checked) Shortcuts.Write(Shortcuts.StartMenuLnk, exe);
-            Shortcuts.RepairBroken(Log);
-        }
-
         void OnMove()
         {
-            try
-            {
-                if (!ConfirmZaloClosed()) { Log("Huỷ: Zalo vẫn đang chạy."); return; }
-                string drive = cmb.SelectedItem.ToString().Substring(0, 1);
-                string root = drive + ":\\Zalo";
-                var work = new List<Item>();
-                for (int i = 0; i < items.Length; i++)
-                    if (chkItems[i].Checked && chkItems[i].Enabled) work.Add(items[i]);
+            if (busy) return;
+            if (!ConfirmZaloClosed()) { Log("Huỷ: Zalo vẫn đang chạy."); return; }
+            if (cmb.SelectedIndex < 0) return;
+            string drive = cmb.SelectedItem.ToString().Substring(0, 1);
+            string root = drive + ":\\Zalo";
+            var work = new List<Item>();
+            for (int i = 0; i < items.Length; i++)
+                if (chkItems[i].Checked && chkItems[i].Enabled) work.Add(items[i]);
+            if (work.Count == 0) return;
+            bool makeDesktop = chkDesktop.Checked;
+            bool makeStart = chkStart.Checked;
+            Log("Bắt đầu chuyển sang " + root + " ...");
+            StartWork(delegate { MoveWorker(work, drive, root, makeDesktop, makeStart); }, "Đang kiểm tra dung lượng...");
+        }
 
-                long need = work.Sum(i => Core.DirBytes(i.Dir));
-                long free = new DriveInfo(drive).AvailableFreeSpace;
-                if (free < (long)(need * 1.1))
+        void MoveWorker(List<Item> work, string drive, string root, bool makeDesktop, bool makeStart)
+        {
+            Action<string> logSafe = delegate(string m) { PostUI(delegate { Log(m); }); };
+            long need = work.Sum(i => Core.DirBytes(i.Dir));
+            lock (progLock) { totalBytes = need; copiedBytes = 0; }
+
+            long free = new DriveInfo(drive).AvailableFreeSpace;
+            if (free < (long)(need * 1.1))
+            {
+                string msg = "LỖI: ổ " + drive + ": còn " + FmtBytes(free) + ", cần ít nhất " + FmtBytes((long)(need * 1.1)) + ".";
+                logSafe(msg);
+                PostUI(delegate
                 {
-                    Log("LỖI: ổ " + drive + ": còn " + (free / 1024.0 / 1024 / 1024).ToString("0.0") + " GB, cần ít nhất " + (need * 1.1 / 1024.0 / 1024 / 1024).ToString("0.0") + " GB.");
-                    return;
+                    lblProgress.Text = "Không đủ dung lượng.";
+                    MessageBox.Show(this, msg, "Không đủ chỗ", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                });
+                return;
+            }
+
+            Directory.CreateDirectory(root);
+            Action<long> onBytes = delegate(long n) { lock (progLock) copiedBytes += n; };
+            bool allOk = true;
+            foreach (var it in work)
+            {
+                lock (progLock) curItem = it.Name;
+                if (!Core.MoveItem(it, root, logSafe, onBytes))
+                {
+                    allOk = false;
+                    logSafe("Dừng: có lỗi. Thư mục đã xong vẫn giữ liên kết, bản -Old còn để dự phòng.");
+                    break;
                 }
-                Directory.CreateDirectory(root);
-                Log("Bắt đầu chuyển sang " + root + " ...");
-                bool allOk = true;
-                foreach (var it in work)
+            }
+
+            string exe = Shortcuts.ZaloExe;
+            if (File.Exists(exe))
+            {
+                if (makeDesktop) Shortcuts.Write(Shortcuts.DesktopLnk, exe);
+                if (makeStart) Shortcuts.Write(Shortcuts.StartMenuLnk, exe);
+                Shortcuts.RepairBroken(logSafe);
+            }
+
+            PostUI(delegate { zaloSeen = false; });
+            if (allOk)
+            {
+                logSafe("Đã chuyển xong. Mở Zalo kiểm tra.");
+                PostUI(delegate
                 {
-                    if (!Core.MoveItem(it, root, Log))
-                    {
-                        allOk = false;
-                        Log("Dừng: có lỗi. Thư mục đã xong vẫn giữ liên kết, bản -Old còn để dự phòng.");
-                        break;
-                    }
-                }
-                EnsureShortcuts();
-                zaloSeen = false;
-                UpdateState();
-                if (allOk)
-                {
-                    Log("Đã chuyển xong. Mở Zalo kiểm tra.");
+                    progress.Value = 100;
+                    lblProgress.Text = "Đã chuyển xong.";
                     MessageBox.Show(this,
                         "Đã chuyển xong dữ liệu Zalo!\n\nBây giờ mở Zalo kiểm tra tin nhắn và file. Khi Zalo chạy được, tool sẽ hỏi bạn có xoá bản cũ (-Old) không.",
                         "Đã chuyển xong", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
+                });
             }
-            catch (Exception ex) { Log("LỖI: " + ex.Message); }
-            UpdateState();
+            else
+            {
+                PostUI(delegate { lblProgress.Text = "Dừng do lỗi, xem nhật ký bên dưới."; });
+            }
         }
 
         void DoDeleteOld()
@@ -537,13 +694,17 @@ namespace ZaloMover
             var olds = Olds();
             if (olds.Length == 0) return;
             Log("Đang xoá bản cũ (-Old) ...");
-            foreach (var it in olds) Core.DeleteOld(it, Log);
-            Log("Xong.");
-            UpdateState();
+            StartWork(delegate
+            {
+                Action<string> logSafe = delegate(string m) { PostUI(delegate { Log(m); }); };
+                foreach (var it in olds) Core.DeleteOld(it, logSafe);
+                logSafe("Xong.");
+            }, "Đang xoá bản cũ...");
         }
 
         void OnDeleteOld()
         {
+            if (busy) return;
             var olds = Olds();
             if (olds.Length == 0) return;
             var r = MessageBox.Show(this,
@@ -554,21 +715,66 @@ namespace ZaloMover
 
         void OnRestore()
         {
-            try
+            if (busy) return;
+            if (!ConfirmZaloClosed()) { Log("Huỷ: Zalo vẫn đang chạy."); return; }
+            var linked = Linked();
+            if (linked.Length == 0) return;
+            var r = MessageBox.Show(this,
+                "Khôi phục Zalo về ổ C (gỡ liên kết, trả dữ liệu về chỗ cũ)?\nBản sao trên ổ kia sẽ bị xoá sau khi khôi phục xong.",
+                "Khôi phục", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (r != DialogResult.Yes) return;
+            Log("Đang khôi phục ...");
+            StartWork(delegate { RestoreWorker(linked); }, "Đang kiểm tra dữ liệu...");
+        }
+
+        void RestoreWorker(Item[] linked)
+        {
+            Action<string> logSafe = delegate(string m) { PostUI(delegate { Log(m); }); };
+            Action<long> onBytes = delegate(long n) { lock (progLock) copiedBytes += n; };
+            lock (progLock) curItem = "Khôi phục";
+
+            string[] targets = new string[linked.Length];
+            long total = 0;
+            for (int i = 0; i < linked.Length; i++)
             {
-                if (!ConfirmZaloClosed()) { Log("Huỷ: Zalo vẫn đang chạy."); return; }
-                var linked = Linked();
-                var r = MessageBox.Show(this,
-                    "Khôi phục Zalo về ổ C (gỡ liên kết, trả dữ liệu về chỗ cũ)?\nBản sao trên ổ kia sẽ bị xoá sau khi khôi phục xong.",
-                    "Khôi phục", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-                if (r != DialogResult.Yes) return;
-                Log("Đang khôi phục ...");
-                foreach (var it in linked) Core.RestoreItem(it, FindTarget(it), Log);
-                Shortcuts.RepairBroken(Log);
-                Log("Đã khôi phục. Mở Zalo thử.");
+                targets[i] = FindTarget(linked[i]);
+                if (targets[i] != null) total += Core.DirBytes(targets[i]);
             }
-            catch (Exception ex) { Log("LỖI: " + ex.Message); }
-            UpdateState();
+            lock (progLock) totalBytes = total;
+
+            for (int i = 0; i < linked.Length; i++)
+                Core.RestoreItem(linked[i], targets[i], logSafe, onBytes);
+
+            Shortcuts.RepairBroken(logSafe);
+            logSafe("Đã khôi phục. Mở Zalo thử.");
+            PostUI(delegate
+            {
+                progress.Value = 100;
+                lblProgress.Text = "Đã khôi phục.";
+            });
+        }
+
+        void OnOpenHelp()
+        {
+            string p = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "HUONG-DAN.txt");
+            if (!File.Exists(p))
+            {
+                MessageBox.Show(this, "Không tìm thấy HUONG-DAN.txt cạnh ZaloMover.exe.", "Hướng dẫn", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try { Process.Start("notepad.exe", "\"" + p + "\""); }
+            catch (Exception ex) { Log("LỖI mở hướng dẫn: " + ex.Message); }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (busy && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                MessageBox.Show(this, "Đang xử lý dữ liệu, vui lòng chờ xong rồi hãy đóng.", "Zalo Mover", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            base.OnFormClosing(e);
         }
 
         protected override void OnShown(EventArgs e)

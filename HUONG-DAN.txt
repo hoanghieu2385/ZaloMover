@@ -1,0 +1,66 @@
+﻿ZALOMOVER — HƯỚNG DẪN CHI TIẾT
+================================
+
+ZaloMover chuyển dữ liệu Zalo từ ổ C sang ổ khác (D, E...) để giảm tải ổ hệ thống.
+Không cần cài đặt, không cần quyền admin. Chỉ cần Windows 10/11.
+
+CÁCH DÙNG
+---------
+1. Chạy ZaloMover.exe (đặt cạnh file này).
+2. Tích các thư mục muốn chuyển (mặc định chọn tất cả thư mục đang có), chọn ổ đích.
+3. Bấm "Chuyển sang ổ mới". Tool tự tắt Zalo nếu đang chạy, sao chép, đối chiếu số file
+   rồi tạo liên kết (junction) tại chỗ cũ. Thanh tiến độ hiện % và dung lượng đã chép.
+   Trong lúc chạy, giao diện vẫn phản hồi bình thường; copy chạy ở ưu tiên thấp nên
+   máy yếu vẫn dùng được việc khác.
+4. Mở Zalo, đăng nhập, kiểm tra tin nhắn / file / media. Khi cửa sổ Zalo hiện lên, tool
+   hỏi "Xoá các thư mục Zalo cũ (-Old) trên ổ C?" — chọn Yes để xoá, No để giữ lại.
+5. Nếu bỏ qua lúc đó, nút "Xoá bản cũ (-Old)" vẫn sáng để bấm sau.
+
+Nếu Zalo không mở được sau khi chuyển: bấm "Khôi phục về chỗ cũ" — tool gỡ liên kết,
+trả dữ liệu về nguyên chỗ trên ổ C rồi xoá bản sao trên ổ kia.
+
+TOOL LÀM GÌ
+----------
+Thư mục                Vị trí gốc
+ZaloData               %APPDATA%\ZaloData
+Zalo (chương trình)    %LOCALAPPDATA%\Programs\Zalo
+zalo-updater           %LOCALAPPDATA%\zalo-updater
+ZaloPC                 %LOCALAPPDATA%\ZaloPC (chỉ có ở bản Zalo cũ)
+Zalo Received Files    %USERPROFILE%\Documents\Zalo Received Files (chỉ có ở bản cũ)
+
+Tool chỉ đụng những thư mục thực sự tồn tại trên máy. Bản Zalo 26.x chỉ còn ZaloData,
+chương trình Zalo và zalo-updater.
+
+Với mỗi thư mục:
+1. Sao chép sang <ổ đích>:\Zalo\<tên thư mục> bằng robocopy (giữ nguyên thuộc tính file).
+2. Đếm số file nguồn và đích — thiếu thì dừng, không đổi gì.
+3. Đổi tên thư mục gốc thành <tên>-Old.
+4. Tạo junction bằng mklink /J trỏ từ chỗ cũ sang ổ mới. Nếu tạo liên kết lỗi thì tự
+   đổi tên -Old về lại.
+
+LỐI TẮT
+-------
+Tool tạo/sửa lối tắt Desktop và Start Menu trỏ về %LOCALAPPDATA%\Programs\Zalo\Zalo.exe
+(đường dẫn gốc trên ổ C, chạy qua liên kết) nên khôi phục hay đổi chỗ không bị hỏng.
+Mỗi lần mở tool, lối tắt Zalo nào trỏ sai (ví dụ còn trỏ D:\Zalo\...) sẽ được sửa lại.
+
+GHI CHÚ
+-------
+- Đừng xoá thư mục <ổ đích>:\Zalo sau khi chuyển — đó là dữ liệu Zalo đang sống.
+- Khi cài lại Windows: cài Zalo mới, rồi tạo lại liên kết bằng tay:
+  mklink /J "<chỗ cũ>" "<ổ>\Zalo\<tên>"
+- Zalo bản 26.x tự cập nhật bình thường khi chương trình và zalo-updater đã được liên kết.
+- Nếu Zalo bị lỗi sau khi chuyển, dùng "Khôi phục về chỗ cũ".
+
+BUILD TỪ SOURCE
+---------------
+Source: src\ZaloMover.cs (C#, .NET Framework 4.x). Cần csc.exe có sẵn trong Windows 10/11
+(không cần Visual Studio).
+Chạy: src\build.bat
+Tạo ZaloMover.exe (~25 KB) ở thư mục gốc.
+
+TỰ KIỂM TRA
+-----------
+ZaloMover.exe --selftest
+Chạy thử toàn bộ chuỗi sao chép → xoá bản cũ → khôi phục → ghi/đọc lối tắt trên thư mục
+giả trong %TEMP%, in PASS/FAIL.
